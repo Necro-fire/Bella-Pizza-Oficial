@@ -2,7 +2,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { Button } from '@/components/ui/button';
 import { Sale, PAYMENT_METHODS } from '@/types/pizzaria';
 import { formatCurrency } from '@/lib/format';
-import { PAPER_SIZE, buildReceiptDocument, escapeHtml } from '@/lib/receipt-print';
+import { RECEIPT_SCREEN_WIDTH, ReceiptText, buildReceiptDocument } from '@/lib/receipt-print';
 import { Printer, Eye, EyeOff } from 'lucide-react';
 import { useState } from 'react';
 
@@ -14,44 +14,6 @@ interface ReceiptDialogProps {
 
 const COMPANY_NAME = 'Bella Pizza';
 const COMPANY_CNPJ = '61.157.280/0001-30';
-
-/** Remove all accents and special characters from text */
-const stripAccents = (text: string): string => {
-  if (!text) return '';
-  // Normalize to NFD to separate base characters from diacritics
-  let result = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-  
-  // Replace common special characters that thermal printers can't handle
-  const specialChars: { [key: string]: string } = {
-    'ç': 'c',
-    'Ç': 'C',
-    'ã': 'a',
-    'õ': 'o',
-    'Ã': 'A',
-    'Õ': 'O',
-    '—': '-',  // em dash to hyphen
-    '–': '-',  // en dash to hyphen
-    '…': '...',  // ellipsis
-    '®': '',   // registered sign
-    '™': '',   // trademark sign
-    '©': '',   // copyright sign
-    '°': 'o',  // degree symbol
-    'º': 'o',  // ordinal indicator
-    'ª': 'a',  // feminine ordinal
-  };
-  
-  Object.keys(specialChars).forEach(char => {
-    result = result.split(char).join(specialChars[char]);
-  });
-  
-  // Remove any remaining non-ASCII printable characters
-  result = result.replace(/[^\u0020-\u007E\n\t]/g, '');
-  
-  return result;
-};
-
-/** Free text from the database, ready to be placed in the receipt HTML */
-const clean = (text: string): string => escapeHtml(stripAccents(text));
 
 export function ReceiptDialog({ sale, open, onOpenChange }: ReceiptDialogProps) {
   const [showPreview, setShowPreview] = useState(false);
@@ -68,24 +30,20 @@ export function ReceiptDialog({ sale, open, onOpenChange }: ReceiptDialogProps) 
     return label;
   };
 
-  const buildReceiptHTML = (): string => {
-    // Separators are CSS borders so they always match the paper width
-    const SEP = '<div class="sep"></div>';
-    const SPACER = '<div class="spacer"></div>';
-    const mainLines: string[] = [];
+  /** Plain-text receipt, fixed width (see receipt-print.ts for why it is text). */
+  const buildReceiptText = (): string => {
+    const r = new ReceiptText();
 
     // Header - Company
-    mainLines.push(`<div class="center bold company-name">${COMPANY_NAME}</div>`);
-    mainLines.push(`<div class="center">CNPJ: ${COMPANY_CNPJ}</div>`);
-    mainLines.push(SEP);
+    r.center(COMPANY_NAME.toUpperCase());
+    r.center(`CNPJ: ${COMPANY_CNPJ}`);
 
-    // Order info
-    mainLines.push(SPACER);
-    mainLines.push(`<div class="center bold section-title">PEDIDO #${escapeHtml(sale.code)}</div>`);
-    mainLines.push(`<div class="center">${sale.deliveryMode === 'entrega' ? 'ENTREGA' : 'RETIRADA'}</div>`);
-    mainLines.push(`<div class="center">${dateStr} - ${timeStr}</div>`);
-    mainLines.push(SPACER);
-    mainLines.push(SEP);
+    // Order info, framed so the order number stands out
+    r.separator('=');
+    r.center(`PEDIDO #${sale.code}`);
+    r.center(sale.deliveryMode === 'entrega' ? 'ENTREGA' : 'RETIRADA');
+    r.center(`${dateStr} - ${timeStr}`);
+    r.separator('=');
 
     // Customer
     const custName = sale.deliveryMode === 'entrega'
@@ -96,153 +54,104 @@ export function ReceiptDialog({ sale, open, onOpenChange }: ReceiptDialogProps) 
       : sale.customerContact;
 
     if (custName || custPhone) {
-      mainLines.push(SEP);
-      mainLines.push(SPACER);
-      mainLines.push(`<div class="center bold section-title">CLIENTE</div>`);
-      if (custName) mainLines.push(`<div>Nome: ${clean(custName)}</div>`);
-      if (custPhone) mainLines.push(`<div>Telefone: ${clean(custPhone)}</div>`);
-      mainLines.push(SPACER);
-      mainLines.push(SEP);
+      r.text('CLIENTE');
+      if (custName) r.text(`Nome: ${custName}`, 2);
+      if (custPhone) r.text(`Telefone: ${custPhone}`, 2);
+      r.separator();
     }
 
     // Delivery address
     if (sale.deliveryMode === 'entrega' && sale.deliveryAddress) {
       const addr = sale.deliveryAddress;
-      mainLines.push(SPACER);
-      mainLines.push(`<div class="center bold section-title">ENDERECO DE ENTREGA</div>`);
-      let addrLine = clean(addr.street);
-      if (addr.number) addrLine += `, ${clean(addr.number)}`;
-      if (addr.neighborhood) addrLine += ` - ${clean(addr.neighborhood)}`;
-      mainLines.push(`<div>${addrLine}</div>`);
-      if (addr.cep) mainLines.push(`<div>CEP: ${clean(addr.cep)}</div>`);
-      if (addr.complement) mainLines.push(`<div>${clean(addr.complement)}</div>`);
-      if (addr.reference) mainLines.push(`<div>${clean(addr.reference)}</div>`);
-      mainLines.push(SPACER);
-      mainLines.push(SEP);
+      r.text('ENDERECO DE ENTREGA');
+      let addrLine = addr.street;
+      if (addr.number) addrLine += `, ${addr.number}`;
+      if (addr.neighborhood) addrLine += ` - ${addr.neighborhood}`;
+      r.text(addrLine, 2);
+      if (addr.cep) r.text(`CEP: ${addr.cep}`, 2);
+      if (addr.complement) r.text(addr.complement, 2);
+      if (addr.reference) r.text(`Ref: ${addr.reference}`, 2);
+      r.separator();
     }
 
     // Separate paid items from free/promotional items
     const paidItems = sale.items.filter(item => item.calculatedPrice > 0);
     const freeItems = sale.items.filter(item => item.calculatedPrice === 0);
 
-    const renderItemRows = (items: typeof sale.items, lines: string[]) => {
+    const renderItems = (items: typeof sale.items) => {
       items.forEach((item, idx) => {
-        const label = clean(getItemLabel(item));
+        if (idx > 0) r.separator('- ');
         const totalItem = item.calculatedPrice * item.quantity;
         const priceLabel = item.calculatedPrice === 0 ? 'Gratis' : formatCurrency(totalItem);
-        lines.push(`<tr><td>${escapeHtml(item.quantity)}</td><td>${label}</td><td class="right">${priceLabel}</td></tr>`);
-
-        if (item.secondFlavor) {
-          lines.push(`<tr><td></td><td colspan="2" class="sub">/ ${clean(item.secondFlavor.name)}</td></tr>`);
-        }
+        // Details are indented under the item name, after the "Nx " quantity
+        r.columns(`${item.quantity}x ${getItemLabel(item)}`, priceLabel, 3);
+        if (item.secondFlavor) r.text(`/ ${item.secondFlavor.name}`, 3);
         if (item.border) {
           const bPrice = item.borderFree ? 'Gratis' : formatCurrency(item.border.price);
-          lines.push(`<tr><td></td><td colspan="2" class="sub">Borda: ${clean(item.border.name)} (${bPrice})</td></tr>`);
+          r.text(`Borda: ${item.border.name} (${bPrice})`, 3);
         }
-        if (item.freeSoda) {
-          lines.push(`<tr><td></td><td colspan="2" class="sub">+ ${clean(item.freeSoda.name)} Gratis</td></tr>`);
-        }
-        item.observations.forEach(obs => {
-          lines.push(`<tr><td></td><td colspan="2" class="sub obs">* ${clean(obs)}</td></tr>`);
-        });
-        // Separator after every item
-        lines.push(`<tr class="item-sep"><td colspan="3"><div class="item-separator"></div></td></tr>`);
+        if (item.freeSoda) r.text(`+ ${item.freeSoda.name} Gratis`, 3);
+        item.observations.forEach(obs => r.text(`* ${obs}`, 3));
       });
     };
 
     // Paid items section
-    mainLines.push(SEP);
-    mainLines.push(SPACER);
-    mainLines.push(`<div class="center bold section-title">ITENS DO PEDIDO</div>`);
-    mainLines.push(SPACER);
-    mainLines.push(`<table><thead><tr><th class="left">Qtd</th><th class="left">Item</th><th class="right">Valor</th></tr></thead><tbody>`);
-    renderItemRows(paidItems.length > 0 ? paidItems : sale.items, mainLines);
-    mainLines.push(`</tbody></table>`);
-    mainLines.push(SPACER);
-    mainLines.push(SEP);
+    r.text('ITENS DO PEDIDO');
+    r.columns('QTD ITEM', 'VALOR');
+    r.separator('- ');
+    renderItems(paidItems.length > 0 ? paidItems : sale.items);
+    r.separator();
 
     // Free/promotional items section (only if there are both paid and free items)
     if (paidItems.length > 0 && freeItems.length > 0) {
-      mainLines.push(SPACER);
-      mainLines.push(`<div class="center bold section-title">ITENS GRATIS</div>`);
-      mainLines.push(SPACER);
-      mainLines.push(`<table><tbody>`);
-      renderItemRows(freeItems, mainLines);
-      mainLines.push(`</tbody></table>`);
-      mainLines.push(SPACER);
-      mainLines.push(SEP);
+      r.text('ITENS GRATIS');
+      renderItems(freeItems);
+      r.separator();
     }
 
     // Totals
-    mainLines.push(SPACER);
-    mainLines.push(`<div class="center bold section-title">TOTAIS</div>`);
-    mainLines.push(SPACER);
     const subtotal = sale.total - (sale.deliveryFee || 0);
-    mainLines.push(`<div class="row"><span>Itens do pedido</span><span>${formatCurrency(subtotal)}</span></div>`);
+    r.columns('Itens do pedido', formatCurrency(subtotal));
     if (sale.deliveryFee && sale.deliveryFee > 0) {
-      mainLines.push(`<div class="row"><span>Taxa de entrega</span><span>${formatCurrency(sale.deliveryFee)}</span></div>`);
+      r.columns('Taxa de entrega', formatCurrency(sale.deliveryFee));
     }
-    mainLines.push(`<div class="row bold total-row"><span>TOTAL</span><span>${formatCurrency(sale.total)}</span></div>`);
-    mainLines.push(SPACER);
-    mainLines.push(SEP);
+    r.columns('TOTAL', formatCurrency(sale.total));
+    r.separator();
 
     // Payment
-    mainLines.push(SPACER);
-    mainLines.push(`<div class="center bold section-title">FORMA DE PAGAMENTO</div>`);
-    mainLines.push(SPACER);
+    r.text('FORMA DE PAGAMENTO');
     sale.payments.forEach(p => {
       const label = PAYMENT_METHODS.find(m => m.method === p.method)?.label || p.method;
-      mainLines.push(`<div class="row"><span>${escapeHtml(label)}</span><span>${formatCurrency(p.amount)}</span></div>`);
+      r.columns(label, formatCurrency(p.amount));
     });
-    if (sale.change > 0) {
-      mainLines.push(`<div class="row"><span>Troco</span><span>${formatCurrency(sale.change)}</span></div>`);
-    }
-    mainLines.push(SPACER);
-    mainLines.push(SEP);
+    if (sale.change > 0) r.columns('Troco', formatCurrency(sale.change));
+    r.separator();
 
     // Observations
     if (sale.observations && sale.observations.length > 0) {
-      mainLines.push(SEP);
-      mainLines.push(SPACER);
-      mainLines.push(`<div class="center bold section-title">OBSERVACOES</div>`);
-      mainLines.push(SPACER);
-      sale.observations.forEach(o => mainLines.push(`<div>${clean(o)}</div>`));
-      mainLines.push(SPACER);
-      mainLines.push(SEP);
+      r.text('OBSERVACOES');
+      sale.observations.forEach(o => r.text(o));
+      r.separator();
     }
 
-    // Sanitize: remove consecutive duplicate separators
-    const sanitized: string[] = [];
-    for (let i = 0; i < mainLines.length; i++) {
-      const isSep = mainLines[i] === SEP;
-      const prevIsSep = sanitized.length > 0 && sanitized[sanitized.length - 1] === SEP;
-      if (isSep && prevIsSep) continue; // skip duplicate
-      sanitized.push(mainLines[i]);
-    }
-
-    // Return wrapped structure
-    return `
-      <div class="receipt-wrapper">
-        <div class="receipt-content">
-          ${sanitized.join('\n')}
-        </div>
-      </div>
-    `;
+    // Extra lines so the end of the receipt clears the tear bar
+    r.blank().blank().blank();
+    return r.toString();
   };
 
   const printReceipt = () => {
-    const content = buildReceiptHTML();
-    const w = window.open('', '', 'width=320,height=600');
+    const w = window.open('', '', 'width=500,height=600');
     if (!w) return;
-    w.document.write(buildReceiptDocument(content));
+    w.document.write(buildReceiptDocument(buildReceiptText()));
     w.document.close();
+    w.focus();
     w.print();
     w.close();
   };
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="bg-card border-border max-w-md">
+      <DialogContent className="bg-card border-border max-w-xl">
         <DialogHeader>
           <DialogTitle className="text-foreground">Imprimir nota do pedido #{sale.code}?</DialogTitle>
         </DialogHeader>
@@ -267,10 +176,10 @@ export function ReceiptDialog({ sale, open, onOpenChange }: ReceiptDialogProps) 
             <iframe
               title="Pré-visualização da nota"
               sandbox="allow-same-origin"
-              srcDoc={buildReceiptDocument(buildReceiptHTML())}
+              srcDoc={buildReceiptDocument(buildReceiptText())}
               onLoad={e => setPreviewHeight(e.currentTarget.contentDocument?.body.scrollHeight ?? 0)}
               className="block mx-auto border-0"
-              style={{ width: PAPER_SIZE.width, height: previewHeight }}
+              style={{ width: RECEIPT_SCREEN_WIDTH, height: previewHeight }}
             />
           </div>
         )}
